@@ -56,6 +56,7 @@
   .btn-play.on { background: var(--panel2); color: var(--carib); }
   .btn-new { background: var(--raspberry); border-color: var(--raspberry); color: #fff; }
   .btn-new:hover { background: var(--rasp-hi); border-color: var(--rasp-hi); box-shadow: 0 0 16px rgba(227, 11, 92, .4); }
+  .btn-queued { border-color: var(--carib) !important; color: var(--carib) !important; box-shadow: 0 0 12px rgba(26, 193, 221, .35); }
   .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 2px; }
   .field { display: flex; align-items: center; gap: 7px; font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
   select {
@@ -2307,7 +2308,7 @@ const songSecs = (s, n) => n * stepSd(s);
    PLAYBACK, PATCH AUDITION, VISUALIZER & UI
    ===================================================================== */
 const $ = id => document.getElementById(id);
-let SONG = null, EVENTS = null, ACTX = null, LIVE = null;
+let SONG = null, EVENTS = null, ACTX = null, LIVE = null, PENDING = null;
 let playing = false, playStart = 0, nextStep = 0, schedTimer = null, rafId = null, pulseAmt = 0;
 const HIST = { list: [], idx: -1 };
 const ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -2337,7 +2338,21 @@ function parseCode(str) {
   return e;
 }
 
+function clearPending() {
+  PENDING = null;
+  if ($('newHook')) $('newHook').classList.remove('btn-queued');
+  if ($('newGroove')) $('newGroove').classList.remove('btn-queued');
+}
+function commitPending() {
+  if (!PENDING) return;
+  const p = PENDING; clearPending();
+  SONG = p.song; EVENTS = p.events;
+  if (LIVE) LIVE.setSong(SONG);
+  $('code').value = codeOf(SONG);
+  flash(p.kind === 'hook' ? 'New hook live!' : 'New groove live!');
+}
 function buildSong(opts) {
+  clearPending();
   const P = makePlan(opts);
   const ev = compose(P);
   SONG = P; EVENTS = ev;
@@ -2368,12 +2383,22 @@ function newSong(keepKey) {
 }
 function variant(kind) {
   if (!SONG) return;
-  const was = playing, curS = was ? currentStep() : 0; if (was) stopPlay();
   const cur = { ...HIST.list[HIST.idx], patches: { ...SONG.patches }, key: SONG.keyOverride, bpm: SONG.bpm };
   if (kind === 'hook') cur.hookVar = (cur.hookVar || 0) + 1; else cur.grooveVar = (cur.grooveVar || 0) + 1;
-  HIST.list[HIST.idx] = cur; buildSong(cur);
-  if (was) startPlay(Math.min(curS, SONG.totalSteps - 1));
-  flash(kind === 'hook' ? 'Fresh chorus & verse hooks composed.' : 'Fresh bass, drums, keys & arp groove.');
+  HIST.list[HIST.idx] = cur;
+  if (!playing || !LIVE) {
+    buildSong(cur);
+    flash(kind === 'hook' ? 'Fresh chorus & verse hooks composed.' : 'Fresh bass, drums, keys & arp groove.');
+    return;
+  }
+  // Seamless bar-quantized live swap: no stop, no audio gap, lands cleanly on Beat 1 of the next bar!
+  const newP = makePlan(cur), newEv = compose(newP);
+  let swapStep = PENDING ? PENDING.swapStep : Math.ceil(nextStep / 16) * 16;
+  if (swapStep >= newP.totalSteps) swapStep = nextStep;
+  PENDING = { song: newP, events: newEv, swapStep, kind };
+  $('newHook').classList.toggle('btn-queued', kind === 'hook');
+  $('newGroove').classList.toggle('btn-queued', kind === 'groove');
+  flash(`Queued new ${kind} for bar ${Math.floor(swapStep / 16) + 1}…`);
 }
 
 function ensureCtx() {
@@ -2418,6 +2443,7 @@ function startPlay(fromStep = 0) {
 }
 function stopPlay(silent) {
   playing = false; clearTimeout(schedTimer); cancelAnimationFrame(rafId);
+  if (PENDING) commitPending();
   if (LIVE) {
     try {
       const now = ACTX.currentTime; LIVE.out.gain.cancelScheduledValues(now); LIVE.out.gain.setTargetAtTime(0, now, .03);
@@ -2433,11 +2459,14 @@ function scheduler() {
   const ahead = ACTX.currentTime + .13, sd = stepSd(SONG);
   while (nextStep < SONG.totalSteps) {
     const t = playStart + stepAt(SONG, nextStep); if (t > ahead) break;
+    let wrapped = false;
     if ($('loopSec').checked && !VID.on) {
       const sec = SONG.sections[SONG.secOfBar[Math.floor((nextStep > 0 ? nextStep - 1 : 0) / 16)]];
       const secEnd = (sec.start + sec.bars) * 16;
-      if (nextStep === secEnd) { const startS = sec.start * 16; playStart = t - stepAt(SONG, startS); nextStep = startS; continue; }
+      if (nextStep === secEnd) { const startS = sec.start * 16; playStart = t - stepAt(SONG, startS); nextStep = startS; wrapped = true; }
     }
+    if (PENDING && (nextStep >= PENDING.swapStep || wrapped)) commitPending();
+    if (wrapped) continue;
     for (const e of EVENTS[nextStep]) {
       playEvent(LIVE, e, t, sd);
       if (e.tr === 'drums' && e.i === 'kick') pulseAmt = Math.min(1, pulseAmt + .42);
@@ -2574,7 +2603,8 @@ function drawRoll(curGs) {
   }
   const yOf = m => h - 22 - ((m - 28) / 62) * (h - 46);
   for (let s = startS; s <= endS; s++) {
-    for (const e of EVENTS[s]) {
+    const evList = (PENDING && s >= PENDING.swapStep) ? PENDING.events[s] : EVENTS[s];
+    for (const e of evList) {
       if (e.tr === 'fx' || MUTE[e.tr]) continue;
       const x = playX + (s - curGs) * pxPerStep;
       if (e.tr === 'drums' || e.tr === 'perc') {
